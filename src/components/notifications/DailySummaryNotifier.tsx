@@ -11,13 +11,12 @@ import {
   isDailySummaryDue,
   loadDailySummaryConfig,
   markDailySummarySent,
-  sendDailySummaryEmail,
 } from '@/lib/notifications/dailySummary';
 
 /**
  * Watches the clock while the portal is open and, once per trading day after
  * the configured closing time, raises the end-of-day sales & profit digest as
- * an in-app/PWA notification (plus email when enabled).
+ * an in-app/PWA notification.
  */
 export const DailySummaryNotifier: React.FC = () => {
   const { addNotification } = useNotifications();
@@ -42,12 +41,6 @@ export const DailySummaryNotifier: React.FC = () => {
         });
       }
       markDailySummarySent(summary.dateKey);
-
-      if (config.email) {
-        sendDailySummaryEmail(summary, config.recipientEmail).catch((err) =>
-          console.warn('[DailySummary] Email dispatch failed:', err)
-        );
-      }
     } catch (err) {
       console.warn('[DailySummary] Could not build daily summary:', err);
     } finally {

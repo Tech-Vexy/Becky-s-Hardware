@@ -203,6 +203,7 @@ export interface SaleItem {
   unit_price_kes: number;
   discount_kes: number;
   line_total_kes: number;
+  unit_cost_kes?: number | null;
 }
 
 export interface Payment {
@@ -343,6 +344,8 @@ export interface AuditLog {
 
 export type SyncOperationType =
   | 'checkout'
+  | 'sale_update'
+  | 'sale_void'
   | 'receive_purchase'
   | 'repayment'
   | 'stock_adjustment'
@@ -416,6 +419,7 @@ export interface SyncQueueItem {
   status: 'pending' | 'syncing' | 'failed' | 'synced' | 'conflict';
   retry_count: number;
   last_error?: string | null;
+  last_attempt_at?: string | null;
   conflict_data?: {
     local_version: any;
     remote_version: any;

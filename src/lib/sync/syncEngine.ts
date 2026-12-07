@@ -9,6 +9,8 @@ import type {
   Payment,
   SaleItem,
   Product,
+  ProductTag,
+  StoreSettings,
 } from '@/lib/types/database';
 
 export interface SyncEngineStatus {
@@ -265,7 +267,7 @@ class SyncEngine {
       }> = [];
 
       // Deduct stock and log movements in local virtual store
-      for (const item of payload.items) {
+      for (const [itemIndex, item] of payload.items.entries()) {
         const prod = await localDb.products.get(item.product_id);
         if (!prod) {
           throw new Error(
@@ -294,6 +296,7 @@ class SyncEngine {
           quantity: item.quantity,
           discount_kes: roundMoney(negotiatedDiscount + (item.discount_kes || 0)),
         });
+        saleItems[itemIndex].unit_cost_kes = Number(prod.buying_price_kes) || 0;
 
         const mov: StockMovement = {
           id: `mov_${Date.now()}_${item.product_id.slice(-6)}`,
@@ -303,6 +306,8 @@ class SyncEngine {
           movement_type: 'sale',
           quantity_delta: -item.quantity,
           unit_cost_kes: prod.buying_price_kes,
+          reference_type: 'sale',
+          reference_id: saleId,
           reason: `Sale checkout ${receiptNumber}`,
           created_by: payload.cashier_id,
           created_by_name: payload.cashier_name,
@@ -401,6 +406,235 @@ class SyncEngine {
     };
   }
 
+  public async updateSale(sale: Sale): Promise<void> {
+    const clientId = `sale_update_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const idempotencyKey = `idemp_${clientId}`;
+    const now = new Date().toISOString();
+
+    await localDb.transaction(
+      'rw',
+      [
+        localDb.sales,
+        localDb.products,
+        localDb.storeSettings,
+        localDb.stockMovements,
+        localDb.offlineReceipts,
+        localDb.syncQueue,
+      ],
+      async () => {
+        const existing = await localDb.sales.get(sale.id);
+        if (!existing || existing.status !== 'completed') {
+          throw new Error('Only locally completed sales can be edited.');
+        }
+        if (!sale.items?.length) throw new Error('A sale must contain at least one item.');
+
+        const settings = await localDb.storeSettings.get('00000000-0000-0000-0000-000000000001');
+        const allowNegativeStock = settings?.allow_negative_stock ?? false;
+
+        for (const oldItem of existing.items || []) {
+          const product = await localDb.products.get(oldItem.product_id);
+          if (!product) throw new Error(`Missing product ${oldItem.product_id}; sale edit was not saved.`);
+          await localDb.products.update(product.id, {
+            stock_on_hand: roundMoney(product.stock_on_hand + oldItem.quantity),
+            updated_at: now,
+          });
+          await localDb.stockMovements.add({
+            id: `sale-edit-restore-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            product_id: product.id,
+            product_name: product.product_name,
+            sku: product.sku,
+            movement_type: 'adjustment',
+            quantity_delta: oldItem.quantity,
+            unit_cost_kes: oldItem.unit_cost_kes ?? product.buying_price_kes,
+            reference_type: 'sale_edit_reversal',
+            reference_id: sale.id,
+            reason: `Restore stock before editing sale ${sale.receipt_number}`,
+            created_by: sale.cashier_id,
+            created_at: now,
+          });
+        }
+
+        let subtotal = 0;
+        let discount = 0;
+        const normalizedItems: SaleItem[] = [];
+        for (const item of sale.items) {
+          const product = await localDb.products.get(item.product_id);
+          if (!product) throw new Error(`Product ${item.product_name_snapshot} is not available locally.`);
+          if (!Number.isFinite(item.quantity) || item.quantity <= 0) {
+            throw new Error('Sale item quantities must be greater than zero.');
+          }
+          if (!Number.isFinite(item.unit_price_kes) || item.unit_price_kes < 0) {
+            throw new Error('Sale item prices cannot be negative.');
+          }
+          const itemDiscount = Number(item.discount_kes) || 0;
+          if (itemDiscount < 0 || itemDiscount > item.quantity * item.unit_price_kes) {
+            throw new Error('Sale item discounts must be within the item total.');
+          }
+          if (!allowNegativeStock && product.stock_on_hand < item.quantity) {
+            throw new Error(
+              `Insufficient stock for ${product.product_name}. Available: ${product.stock_on_hand}, requested: ${item.quantity}.`
+            );
+          }
+
+          const lineTotal = roundMoney(item.quantity * item.unit_price_kes - itemDiscount);
+          subtotal += item.quantity * item.unit_price_kes;
+          discount += itemDiscount;
+          const normalizedItem: SaleItem = {
+            ...item,
+            id: item.id || `sale-item-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            sale_id: sale.id,
+            product_name_snapshot: product.product_name,
+            sku_snapshot: product.sku,
+            discount_kes: itemDiscount,
+            line_total_kes: lineTotal,
+            unit_cost_kes: item.unit_cost_kes ?? (Number(product.buying_price_kes) || 0),
+          };
+          normalizedItems.push(normalizedItem);
+
+          await localDb.products.update(product.id, {
+            stock_on_hand: roundMoney(product.stock_on_hand - item.quantity),
+            updated_at: now,
+          });
+          await localDb.stockMovements.add({
+            id: `sale-edit-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            product_id: product.id,
+            product_name: product.product_name,
+            sku: product.sku,
+            movement_type: 'sale',
+            quantity_delta: -item.quantity,
+            unit_cost_kes: normalizedItem.unit_cost_kes,
+            reference_type: 'sale',
+            reference_id: sale.id,
+            reason: `Updated sale ${sale.receipt_number}`,
+            created_by: sale.cashier_id,
+            created_at: now,
+          });
+        }
+
+        const total = roundMoney(Math.max(0, subtotal - discount));
+        const payments = (sale.payments || []).map((payment) => ({
+          ...payment,
+          sale_id: sale.id,
+          amount_kes: roundMoney(Number(payment.amount_kes) || 0),
+        }));
+        const amountPaid = roundMoney(payments.reduce((sum, payment) => sum + payment.amount_kes, 0));
+        if (payments.some((payment) => payment.amount_kes <= 0) || amountPaid > total) {
+          throw new Error('Payment amounts must be positive and cannot exceed the updated sale total.');
+        }
+
+        const updatedSale: Sale = {
+          ...sale,
+          status: 'completed',
+          subtotal_kes: roundMoney(subtotal),
+          discount_kes: roundMoney(discount),
+          tax_kes: vatFromInclusiveTotal(total),
+          total_kes: total,
+          amount_paid_kes: amountPaid,
+          items: normalizedItems,
+          payments,
+          updated_at: now,
+        };
+        await localDb.sales.put(updatedSale);
+        await localDb.offlineReceipts.update(updatedSale.receipt_number, {
+          customer_name: updatedSale.customer_name_snapshot || 'Walk-In Customer',
+          total_kes: total,
+          amount_paid_kes: amountPaid,
+          payment_method: payments.map((payment) => payment.method).join(', '),
+          provider_reference: payments.find((payment) => payment.provider_reference)?.provider_reference || undefined,
+          items_count: normalizedItems.length,
+          sync_status: 'queued',
+        });
+
+        await localDb.syncQueue.add({
+          client_id: clientId,
+          idempotency_key: idempotencyKey,
+          operation_type: 'sale_update',
+          payload: {
+            sale_id: updatedSale.id,
+            customer_id: updatedSale.customer_id || null,
+            customer_name_snapshot: updatedSale.customer_name_snapshot || null,
+            notes: updatedSale.notes || null,
+            items: normalizedItems.map((item) => ({
+              product_id: item.product_id,
+              quantity: item.quantity,
+              unit_price_kes: item.unit_price_kes,
+              discount_kes: item.discount_kes,
+              unit_cost_kes: item.unit_cost_kes,
+            })),
+            payments,
+          },
+          status: 'pending',
+          retry_count: 0,
+          created_at: now,
+        });
+      }
+    );
+
+    this.notify();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('beckys-hardware:data-refreshed', { detail: { type: 'sales' } }));
+      window.dispatchEvent(new CustomEvent('beckys-hardware:sales-updated'));
+    }
+    if (this.isOnline) this.syncPendingQueue().catch(console.error);
+  }
+
+  public async voidSale(saleId: string): Promise<void> {
+    const clientId = `sale_void_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+    const idempotencyKey = `idemp_${clientId}`;
+    const now = new Date().toISOString();
+
+    await localDb.transaction(
+      'rw',
+      [localDb.sales, localDb.products, localDb.stockMovements, localDb.offlineReceipts, localDb.syncQueue],
+      async () => {
+        const sale = await localDb.sales.get(saleId);
+        if (!sale || sale.status !== 'completed') throw new Error('Only completed sales can be voided.');
+
+        for (const item of sale.items || []) {
+          const product = await localDb.products.get(item.product_id);
+          if (!product) throw new Error(`Missing product ${item.product_id}; sale was not voided.`);
+          await localDb.products.update(product.id, {
+            stock_on_hand: roundMoney(product.stock_on_hand + item.quantity),
+            updated_at: now,
+          });
+          await localDb.stockMovements.add({
+            id: `sale-void-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+            product_id: product.id,
+            product_name: product.product_name,
+            sku: product.sku,
+            movement_type: 'adjustment',
+            quantity_delta: item.quantity,
+            unit_cost_kes: item.unit_cost_kes ?? product.buying_price_kes,
+            reference_type: 'sale_void',
+            reference_id: sale.id,
+            reason: `Restore stock for voided sale ${sale.receipt_number}`,
+            created_by: sale.cashier_id,
+            created_at: now,
+          });
+        }
+
+        await localDb.sales.update(sale.id, { status: 'voided', updated_at: now });
+        await localDb.offlineReceipts.update(sale.receipt_number, { sync_status: 'queued' });
+        await localDb.syncQueue.add({
+          client_id: clientId,
+          idempotency_key: idempotencyKey,
+          operation_type: 'sale_void',
+          payload: { sale_id: sale.id },
+          status: 'pending',
+          retry_count: 0,
+          created_at: now,
+        });
+      }
+    );
+
+    this.notify();
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent('beckys-hardware:data-refreshed', { detail: { type: 'sales' } }));
+      window.dispatchEvent(new CustomEvent('beckys-hardware:sales-updated'));
+    }
+    if (this.isOnline) this.syncPendingQueue().catch(console.error);
+  }
+
   /**
    * Queue any generic operation (e.g. stock adjustment, repayment, receiving)
    */
@@ -455,23 +689,32 @@ class SyncEngine {
     let failedCount = 0;
 
     try {
+      if (!isSupabaseConfigured() || !this.isOnline) {
+        return { synced: 0, failed: 0 };
+      }
+
       const pendingItems = await localDb.syncQueue
         .where('status')
         .equals('pending')
         .toArray();
+      const now = Date.now();
+      const readyItems = pendingItems.filter((item) => {
+        if (!item.last_attempt_at) return true;
+        const backoffMs = Math.min(5 * 60 * 1000, 1000 * 2 ** Math.min(item.retry_count, 8));
+        return now - new Date(item.last_attempt_at).getTime() >= backoffMs;
+      });
 
-      if (pendingItems.length === 0) {
+      if (readyItems.length === 0) {
         return { synced: 0, failed: 0 };
       }
 
-      console.log(`Syncing ${pendingItems.length} queued operations to Cloud Supabase...`);
+      console.log(`Syncing ${readyItems.length} queued operations to Cloud Supabase...`);
 
-      for (const item of pendingItems) {
+      for (const item of readyItems) {
         try {
-          if (isSupabaseConfigured()) {
-            let syncError: any = null;
+          let syncError: any = null;
 
-            if (item.operation_type === 'product_upsert') {
+          if (item.operation_type === 'product_upsert') {
               const { error } = await supabase.from('products').upsert(item.payload);
               syncError = error;
             } else if (item.operation_type === 'product_delete') {
@@ -484,12 +727,8 @@ class SyncEngine {
               const { error } = await supabase.from('profiles').delete().eq('user_id', item.payload.user_id);
               syncError = error;
             } else if (item.operation_type === 'invoice_upsert') {
-              try {
-                const { error } = await supabase.from('invoices').upsert(item.payload);
-                syncError = error;
-              } catch (e) {
-                console.warn('Cloud invoice sync fallback:', e);
-              }
+              const { error } = await supabase.from('invoices').upsert(item.payload);
+              syncError = error;
             } else if (item.operation_type === 'invoice_delete') {
               const { error } = await supabase.from('invoices').delete().eq('id', item.payload.id);
               syncError = error;
@@ -520,6 +759,12 @@ class SyncEngine {
             } else if (item.operation_type === 'settings_upsert') {
               const { error } = await supabase.from('store_settings').upsert(item.payload);
               syncError = error;
+            } else if (item.operation_type === 'tag_upsert') {
+              const { error } = await supabase.from('product_tags').upsert(item.payload);
+              syncError = error;
+            } else if (item.operation_type === 'tag_delete') {
+              const { error } = await supabase.from('product_tags').delete().eq('id', item.payload.id);
+              syncError = error;
             } else if (item.operation_type === 'payment_verification') {
               const { error } = await supabase.rpc('rpc_verify_payment', {
                 p_payment_id: item.payload.payment_id,
@@ -536,6 +781,12 @@ class SyncEngine {
                   .equals(item.payload.receipt_number)
                   .modify({ sync_status: 'synced', sale_id: data.sale_id });
               }
+            } else if (item.operation_type === 'sale_update') {
+              const { error } = await supabase.rpc('rpc_update_sale', { payload: item.payload });
+              syncError = error;
+            } else if (item.operation_type === 'sale_void') {
+              const { error } = await supabase.rpc('rpc_void_sale', { payload: item.payload });
+              syncError = error;
             } else {
               let rpcName = '';
               switch (item.operation_type) {
@@ -552,11 +803,11 @@ class SyncEngine {
                   rpcName = 'rpc_process_return';
                   break;
                 default:
-                  console.warn(`Unsupported sync operation type: ${item.operation_type}`);
+                  syncError = new Error(`Unsupported sync operation type: ${item.operation_type}`);
                   break;
               }
 
-              if (rpcName) {
+              if (rpcName && !syncError) {
                 const { error } = await supabase.rpc(rpcName, { payload: item.payload });
                 syncError = error;
               }
@@ -581,22 +832,15 @@ class SyncEngine {
                 continue;
               }
 
-              if (item.retry_count >= 5) {
-                await localDb.syncQueue.update(item.id!, {
-                  status: 'failed',
-                  last_error: syncError.message,
-                  retry_count: item.retry_count + 1,
-                });
-              } else {
-                await localDb.syncQueue.update(item.id!, {
-                  last_error: syncError.message,
-                  retry_count: item.retry_count + 1,
-                });
-              }
+              await localDb.syncQueue.update(item.id!, {
+                status: 'pending',
+                last_error: syncError.message,
+                last_attempt_at: new Date().toISOString(),
+                retry_count: item.retry_count + 1,
+              });
               failedCount++;
               continue;
             }
-          }
 
           // Mark as synced locally
           await localDb.syncQueue.update(item.id!, {
@@ -608,7 +852,9 @@ class SyncEngine {
         } catch (itemErr: any) {
           console.error(`Error syncing item ${item.idempotency_key}:`, itemErr);
           await localDb.syncQueue.update(item.id!, {
+            status: 'pending',
             last_error: itemErr.message || 'Unknown network error',
+            last_attempt_at: new Date().toISOString(),
             retry_count: item.retry_count + 1,
           });
           failedCount++;
@@ -659,7 +905,49 @@ class SyncEngine {
         errors.push(`Categories pull: ${err.message}`);
       }
 
-      // 2. Pull Products
+      // 2. Pull the single store configuration unless a local edit is waiting to sync.
+      try {
+        const pendingSettings = await localDb.syncQueue
+          .where('status')
+          .equals('pending')
+          .filter((item) => item.operation_type === 'settings_upsert')
+          .first();
+        if (!pendingSettings) {
+          const { data: remoteSettings, error: settingsErr } = await supabase
+            .from('store_settings')
+            .select('*')
+            .eq('id', '00000000-0000-0000-0000-000000000001')
+            .maybeSingle();
+          if (settingsErr) throw settingsErr;
+          if (remoteSettings) {
+            await localDb.storeSettings.put(remoteSettings as StoreSettings);
+            pulledCount++;
+          }
+        }
+      } catch (err: any) {
+        errors.push(`Store settings pull: ${err.message}`);
+      }
+
+      // 3. Pull shared product tags, preserving local queued edits.
+      try {
+        const queuedTags = await localDb.syncQueue
+          .where('status')
+          .equals('pending')
+          .filter((item) => item.operation_type === 'tag_upsert' || item.operation_type === 'tag_delete')
+          .toArray();
+        const pendingTagIds = new Set(queuedTags.map((item) => item.payload.id as string));
+        const { data: remoteTags, error: tagsErr } = await supabase.from('product_tags').select('*');
+        if (tagsErr) throw tagsErr;
+        for (const tag of remoteTags || []) {
+          if (pendingTagIds.has(tag.id)) continue;
+          await localDb.productTags.put(tag as ProductTag);
+          pulledCount++;
+        }
+      } catch (err: any) {
+        errors.push(`Product tags pull: ${err.message}`);
+      }
+
+      // 4. Pull Products
       try {
         const { data: remoteProds, error: prodErr } = await supabase
           .from('products')
@@ -693,6 +981,7 @@ class SyncEngine {
               active: Boolean(p.active),
               stock_location: p.stock_location || 'SHOP',
               notes: p.notes || undefined,
+              tags: p.tags || [],
               created_at: p.created_at,
               updated_at: p.updated_at,
             };
@@ -704,7 +993,7 @@ class SyncEngine {
         errors.push(`Products pull: ${err.message}`);
       }
 
-      // 3. Pull Customers
+      // 5. Pull Customers
       try {
         const { data: remoteCusts, error: custErr } = await supabase
           .from('customers')
@@ -732,7 +1021,7 @@ class SyncEngine {
         errors.push(`Customers pull: ${err.message}`);
       }
 
-      // 4. Pull Suppliers
+      // 6. Pull Suppliers
       try {
         const { data: remoteSups, error: supErr } = await supabase
           .from('suppliers')
@@ -760,7 +1049,7 @@ class SyncEngine {
         errors.push(`Suppliers pull: ${err.message}`);
       }
 
-      // 5. Pull Invoices
+      // 7. Pull Invoices
       try {
         const { data: remoteInvs, error: invErr } = await supabase
           .from('invoices')
@@ -803,16 +1092,28 @@ class SyncEngine {
         errors.push(`Invoices pull: ${err.message}`);
       }
 
-      // 6. Pull Sales with Line Items and Payments (Enables cross-browser sync!)
+      // 8. Pull every sale page so older records remain available on every device.
       try {
-        const { data: remoteSales, error: salesErr } = await supabase
-          .from('sales')
-          .select('*, sale_items(*), payments(*)')
-          .order('created_at', { ascending: false })
-          .limit(200);
+        const queuedSales = await localDb.syncQueue.where('status').equals('pending').toArray();
+        const pendingSaleIds = new Set(
+          queuedSales
+            .filter((item) => item.operation_type === 'sale_update' || item.operation_type === 'sale_void')
+            .map((item) => item.payload.sale_id as string)
+        );
 
-        if (!salesErr && remoteSales && remoteSales.length > 0) {
+        for (let offset = 0; ; offset += 500) {
+          const { data: remoteSales, error: salesErr } = await supabase
+            .from('sales')
+            .select('*, sale_items(*), payments(*)')
+            .order('created_at', { ascending: true })
+            .range(offset, offset + 499);
+
+          if (salesErr) throw salesErr;
+          if (!remoteSales?.length) break;
+
           for (const s of remoteSales) {
+            if (pendingSaleIds.has(s.id)) continue;
+
             // Deduplicate if local sale was saved under temporary client UUID
             const existingByReceipt = await localDb.sales
               .where('receipt_number')
@@ -853,6 +1154,7 @@ class SyncEngine {
                 unit_price_kes: Number(si.unit_price_kes) || 0,
                 discount_kes: Number(si.discount_kes) || 0,
                 line_total_kes: Number(si.line_total_kes) || 0,
+                unit_cost_kes: Number(si.unit_cost_kes) || 0,
               })),
               payments: (s.payments || []).map((p: any) => ({
                 id: p.id,
@@ -888,12 +1190,13 @@ class SyncEngine {
             await localDb.offlineReceipts.put(receiptRecord);
             pulledCount++;
           }
+          if (remoteSales.length < 500) break;
         }
       } catch (err: any) {
         errors.push(`Sales pull: ${err.message}`);
       }
 
-      // 7. Pull Customer Credit Repayments
+      // 9. Pull Customer Credit Repayments
       try {
         const { data: remoteRepays, error: repayErr } = await supabase
           .from('customer_repayments')
@@ -922,7 +1225,7 @@ class SyncEngine {
         errors.push(`Repayments pull: ${err.message}`);
       }
 
-      // 8. Pull Purchases & Stock Orders
+      // 10. Pull Purchases & Stock Orders
       try {
         const { data: remotePurchases, error: purchErr } = await supabase
           .from('purchases')
@@ -964,6 +1267,126 @@ class SyncEngine {
         }
       } catch (err: any) {
         errors.push(`Purchases pull: ${err.message}`);
+      }
+
+      // 11. Pull returns so refunds and returned stock are reflected on every device.
+      try {
+        const queuedReturns = await localDb.syncQueue
+          .where('status')
+          .equals('pending')
+          .filter((item) => item.operation_type === 'return')
+          .toArray();
+        const pendingReturnIds = new Set(queuedReturns.map((item) => item.payload.id as string));
+
+        for (let offset = 0; ; offset += 500) {
+          const { data: remoteReturns, error: returnsErr } = await supabase
+            .from('returns')
+            .select('*, return_items(*)')
+            .order('created_at', { ascending: true })
+            .range(offset, offset + 499);
+          if (returnsErr) throw returnsErr;
+          if (!remoteReturns?.length) break;
+
+          for (const remoteReturn of remoteReturns) {
+            if (pendingReturnIds.has(remoteReturn.id)) continue;
+            await localDb.returns.put({
+              id: remoteReturn.id,
+              return_number: remoteReturn.return_number,
+              sale_id: remoteReturn.sale_id,
+              customer_id: remoteReturn.customer_id,
+              customer_name: remoteReturn.customer_name || undefined,
+              cashier_id: remoteReturn.cashier_id,
+              refund_method: remoteReturn.refund_method,
+              total_refund_kes: Number(remoteReturn.total_refund_kes) || 0,
+              reason: remoteReturn.reason,
+              return_date: remoteReturn.created_at,
+              created_at: remoteReturn.created_at,
+              items: (remoteReturn.return_items || []).map((item: any) => ({
+                id: item.id,
+                return_id: item.return_id,
+                product_id: item.product_id,
+                quantity: Number(item.quantity) || 0,
+                unit_price_kes: Number(item.unit_price_kes) || 0,
+                line_total_kes: Number(item.line_total_kes) || 0,
+                restock_inventory: Boolean(item.restock_inventory),
+                condition: item.condition,
+              })),
+            });
+            pulledCount++;
+          }
+          if (remoteReturns.length < 500) break;
+        }
+      } catch (err: any) {
+        errors.push(`Returns pull: ${err.message}`);
+      }
+
+      // 12. Pull all expenses for complete period profit calculations.
+      try {
+        for (let offset = 0; ; offset += 500) {
+          const { data: remoteExpenses, error: expenseErr } = await supabase
+            .from('expenses')
+            .select('*')
+            .order('expense_date', { ascending: true })
+            .range(offset, offset + 499);
+          if (expenseErr) throw expenseErr;
+          if (!remoteExpenses?.length) break;
+
+          await localDb.expenses.bulkPut(
+            remoteExpenses.map((expense) => ({
+              id: expense.id,
+              expense_number: expense.expense_number,
+              expense_date: expense.expense_date,
+              category: expense.category,
+              amount_kes: Number(expense.amount_kes) || 0,
+              description: expense.description,
+              paid_to: expense.paid_to,
+              payment_method: expense.payment_method,
+              provider_reference: expense.provider_reference,
+              receipt_ref: expense.receipt_ref,
+              created_by: expense.created_by,
+              created_by_name: expense.created_by_name,
+              approved_by: expense.approved_by,
+              created_at: expense.created_at,
+              updated_at: expense.updated_at,
+            }))
+          );
+          pulledCount += remoteExpenses.length;
+          if (remoteExpenses.length < 500) break;
+        }
+      } catch (err: any) {
+        errors.push(`Expenses pull: ${err.message}`);
+      }
+
+      // 13. Pull stock movement cost snapshots for profit reports and ledger sync.
+      try {
+        for (let offset = 0; ; offset += 500) {
+          const { data: remoteMovements, error: movementErr } = await supabase
+            .from('stock_movements')
+            .select('*')
+            .order('created_at', { ascending: true })
+            .range(offset, offset + 499);
+          if (movementErr) throw movementErr;
+          if (!remoteMovements?.length) break;
+
+          await localDb.stockMovements.bulkPut(
+            remoteMovements.map((movement) => ({
+              id: movement.id,
+              product_id: movement.product_id,
+              movement_type: movement.movement_type,
+              quantity_delta: Number(movement.quantity_delta) || 0,
+              unit_cost_kes: movement.unit_cost_kes == null ? null : Number(movement.unit_cost_kes),
+              reference_type: movement.reference_type,
+              reference_id: movement.reference_id,
+              reason: movement.reason,
+              created_by: movement.created_by,
+              created_at: movement.created_at,
+            }))
+          );
+          pulledCount += remoteMovements.length;
+          if (remoteMovements.length < 500) break;
+        }
+      } catch (err: any) {
+        errors.push(`Stock movements pull: ${err.message}`);
       }
 
       this.lastSyncTime = new Date().toISOString();

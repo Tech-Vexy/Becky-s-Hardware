@@ -36,7 +36,6 @@ import {
   dailySummaryTitle,
   loadDailySummaryConfig,
   saveDailySummaryConfig,
-  sendDailySummaryEmail,
   type DailySummaryConfig,
 } from '@/lib/notifications/dailySummary';
 
@@ -58,7 +57,7 @@ export default function SettingsPage() {
   const [isSaving, setIsSaving] = useState(false);
   const [isSendingTestEmail, setIsSendingTestEmail] = useState(false);
   const [isBroadcastingPusher, setIsBroadcastingPusher] = useState(false);
-  const [isSendingDailyPreview, setIsSendingDailyPreview] = useState(false);
+  const [isGeneratingDailyPreview, setIsGeneratingDailyPreview] = useState(false);
   const [dailySummaryConfig, setDailySummaryConfig] = useState<DailySummaryConfig>({
     ...DEFAULT_DAILY_SUMMARY_CONFIG,
   });
@@ -175,7 +174,7 @@ export default function SettingsPage() {
 
   const handleTestEmailAlert = async () => {
     setIsSendingTestEmail(true);
-    const targetEmail = dailySummaryConfig.recipientEmail || user?.email || 'kamenengewa@gmail.com';
+    const targetEmail = user?.email || 'kamenengewa@gmail.com';
     const success = await dispatchEmailAlert({
       type: 'system',
       title: 'Test Email Alert: Store Notification',
@@ -236,12 +235,9 @@ export default function SettingsPage() {
   };
 
   const handlePreviewDailySummary = async () => {
-    setIsSendingDailyPreview(true);
+    setIsGeneratingDailyPreview(true);
     try {
       const summary = await buildDailySummary();
-      const targetEmail = dailySummaryConfig.recipientEmail || user?.email || 'kamenengewa@gmail.com';
-
-      // 1. Local Notification
       if (dailySummaryConfig.localNotifications !== false) {
         addNotification({
           type: 'system',
@@ -251,22 +247,11 @@ export default function SettingsPage() {
           data: summary,
         });
       }
-
-      // 2. Email via Resend
-      if (dailySummaryConfig.email) {
-        const sent = await sendDailySummaryEmail(summary, targetEmail);
-        if (sent) {
-          showToast('system', 'Daily Report Dispatched', `Summary emailed to ${targetEmail} via Resend.`);
-        } else {
-          showToast('system', 'Email Logged', 'Summary generated and logged. Check Resend API key.');
-        }
-      } else {
-        showToast('system', 'Daily Summary Ready', 'Summary generated and displayed locally.');
-      }
+      showToast('system', 'Daily Summary Ready', 'Summary generated and displayed locally.');
     } catch (err: any) {
       showToast('system', 'Summary Error', err?.message || "Could not build today's summary.");
     } finally {
-      setIsSendingDailyPreview(false);
+      setIsGeneratingDailyPreview(false);
     }
   };
 
@@ -670,14 +655,14 @@ export default function SettingsPage() {
                 <Mail className="h-3.5 w-3.5 text-slate-500" />
                 <span>Automated Email Alerts (Resend)</span>
                 <span className="font-mono text-[10px] text-amber-700 bg-amber-50 px-2 py-0.5 rounded-full border border-amber-200">
-                  {dailySummaryConfig.recipientEmail || user?.email || 'kamenengewa@gmail.com'}
+                  {user?.email || 'kamenengewa@gmail.com'}
                 </span>
                 <span className="bg-emerald-50 text-emerald-700 border border-emerald-200 px-1.5 py-0.5 rounded text-[9px] font-bold">
                   Resend Active
                 </span>
               </div>
               <div className="text-[11px] text-slate-500 mt-0.5">
-                Delivers realtime stock alerts and daily store performance digests directly to the store owner's inbox.
+                Delivers realtime stock and payment alerts directly to the store owner&apos;s inbox.
               </div>
             </div>
             <Button
@@ -766,7 +751,7 @@ export default function SettingsPage() {
             <div>
               <h3 className="text-sm font-bold text-slate-900">Daily End-of-Day Summary</h3>
               <p className="text-[11px] text-slate-500">
-                Automatic digest of the day&apos;s sales, profits, expenses, and payment mix dispatched via Resend and local device notifications
+                Automatic digest of the day&apos;s sales, profits, expenses, and payment mix shown through local device notifications
               </p>
             </div>
           </div>
@@ -799,7 +784,7 @@ export default function SettingsPage() {
             </button>
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div className="grid grid-cols-1 gap-4">
             <div>
               <label className="font-bold text-slate-700">End-of-Day Closing Time (EAT)</label>
               <input
@@ -814,49 +799,9 @@ export default function SettingsPage() {
               </div>
             </div>
 
-            <div>
-              <label className="font-bold text-slate-700">Owner Report Email (Resend)</label>
-              <input
-                type="email"
-                value={dailySummaryConfig.recipientEmail || 'kamenengewa@gmail.com'}
-                onChange={(e) => handleUpdateDailySummaryConfig({ recipientEmail: e.target.value })}
-                disabled={!canManageInventory}
-                placeholder="kamenengewa@gmail.com"
-                className="w-full mt-1 p-2 rounded-xl border border-slate-300 font-mono text-xs focus:outline-none disabled:bg-slate-50"
-              />
-              <div className="text-[10px] text-slate-400 mt-1">
-                Where Resend sends the daily sales and profit breakdown
-              </div>
-            </div>
           </div>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
-            <div className="flex items-center justify-between p-3 bg-slate-50 rounded-xl">
-              <div className="flex items-center gap-2.5">
-                <Mail className="h-4 w-4 text-slate-500" />
-                <div>
-                  <div className="font-bold text-slate-900">Email Daily Digest (Resend)</div>
-                  <div className="text-[11px] text-slate-500">
-                    Sends full financial summary to {dailySummaryConfig.recipientEmail || 'store owner'}
-                  </div>
-                </div>
-              </div>
-              <button
-                type="button"
-                onClick={() => handleUpdateDailySummaryConfig({ email: !dailySummaryConfig.email })}
-                disabled={!canManageInventory}
-                className={`w-12 h-6 rounded-full transition-colors ${
-                  dailySummaryConfig.email ? 'bg-amber-600' : 'bg-slate-300'
-                } disabled:opacity-50`}
-              >
-                <div
-                  className={`w-5 h-5 bg-white rounded-full shadow transition-transform ${
-                    dailySummaryConfig.email ? 'translate-x-6' : 'translate-x-0.5'
-                  }`}
-                />
-              </button>
-            </div>
-
             <div className="flex items-center justify-between p-3 bg-slate-50 rounded-xl">
               <div className="flex items-center gap-2.5">
                 <Bell className="h-4 w-4 text-slate-500" />
@@ -890,20 +835,20 @@ export default function SettingsPage() {
 
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 p-3.5 bg-slate-50 rounded-xl border border-slate-100">
             <div>
-              <div className="font-bold text-slate-900">Send Today&apos;s Summary Now</div>
+              <div className="font-bold text-slate-900">Generate Today&apos;s Summary</div>
               <div className="text-[11px] text-slate-500 mt-0.5">
-                Immediately compiles today&apos;s sales, profits, and M-Pesa totals and dispatches via Resend email and local notification.
+                Immediately compiles today&apos;s sales, profits, and M-Pesa totals and adds the summary to local notifications.
               </div>
             </div>
             <Button
               type="button"
               variant="primary"
               size="sm"
-              isLoading={isSendingDailyPreview}
+              isLoading={isGeneratingDailyPreview}
               onClick={handlePreviewDailySummary}
               className="font-bold whitespace-nowrap self-start sm:self-auto shadow-sm"
             >
-              Send Daily Report Now
+              Generate Daily Summary
             </Button>
           </div>
         </div>

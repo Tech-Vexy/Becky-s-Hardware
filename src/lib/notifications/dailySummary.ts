@@ -2,8 +2,7 @@
  * Becky's Hardware Store — Daily End-of-Day Summary
  *
  * Builds a once-per-day digest of the store's performance from the local
- * offline-first ledger (Dexie) and delivers it as an in-app/PWA notification
- * and, optionally, as an email to the store owner.
+ * offline-first ledger (Dexie) and delivers it as an in-app/PWA notification.
  *
  * All date boundaries are evaluated in Africa/Nairobi time so the summary
  * always reflects the store's trading day rather than the UTC date.
@@ -11,7 +10,6 @@
 
 import { localDb } from '@/lib/dexie/db';
 import { formatKES } from '@/lib/utils/formatters';
-import { dispatchEmailAlert } from '@/lib/notifications/emailAlerts';
 import type { Sale, Product, Expense, CustomerRepayment } from '@/lib/types/database';
 
 const NAIROBI_TZ = 'Africa/Nairobi';
@@ -27,10 +25,6 @@ export interface DailySummaryConfig {
   enabled: boolean;
   /** Local (Nairobi) time of day in HH:MM, e.g. "20:00". */
   time: string;
-  /** Also email the digest to the store owner via Resend. */
-  email: boolean;
-  /** Email address receiving the daily report. Defaults to kamenengewa@gmail.com. */
-  recipientEmail?: string;
   /** Whether to trigger native local device notifications. */
   localNotifications?: boolean;
 }
@@ -38,8 +32,6 @@ export interface DailySummaryConfig {
 export const DEFAULT_DAILY_SUMMARY_CONFIG: DailySummaryConfig = {
   enabled: true,
   time: '20:00',
-  email: true,
-  recipientEmail: 'kamenengewa@gmail.com',
   localNotifications: true,
 };
 
@@ -131,16 +123,9 @@ function normalizeConfig(raw: Partial<DailySummaryConfig> | null | undefined): D
     ? raw.time
     : DEFAULT_DAILY_SUMMARY_CONFIG.time;
 
-  const recipientEmail =
-    typeof raw?.recipientEmail === 'string' && raw.recipientEmail.includes('@')
-      ? raw.recipientEmail.trim()
-      : DEFAULT_DAILY_SUMMARY_CONFIG.recipientEmail;
-
   return {
     enabled: typeof raw?.enabled === 'boolean' ? raw.enabled : DEFAULT_DAILY_SUMMARY_CONFIG.enabled,
     time,
-    email: typeof raw?.email === 'boolean' ? raw.email : DEFAULT_DAILY_SUMMARY_CONFIG.email,
-    recipientEmail,
     localNotifications:
       typeof raw?.localNotifications === 'boolean'
         ? raw.localNotifications
@@ -319,7 +304,7 @@ export async function buildDailySummary(dateKey: string = getNairobiDateKey()): 
   };
 }
 
-// ─── Presentation & delivery ────────────────────────────────────────────────
+// ─── Presentation ───────────────────────────────────────────────────────────
 
 export function dailySummaryTitle(summary: DailySummary): string {
   return `End of Day Summary — ${summary.dateLabel}`;
@@ -340,47 +325,4 @@ export function dailySummaryMessage(summary: DailySummary): string {
     `Credit ${formatKES(summary.paymentBreakdown.credit)}.` +
     top
   );
-}
-
-/** Emails the digest through the shared alert endpoint (Resend/SendGrid). */
-export async function sendDailySummaryEmail(
-  summary: DailySummary,
-  recipientEmail?: string
-): Promise<boolean> {
-  const targetEmail = recipientEmail || loadDailySummaryConfig().recipientEmail || 'kamenengewa@gmail.com';
-  return dispatchEmailAlert({
-    type: 'system',
-    title: dailySummaryTitle(summary),
-    message: dailySummaryMessage(summary),
-    subject: `[Daily Report] ${summary.dateLabel} — Becky's Hardware`,
-    headerLabel: 'DAILY STORE REPORT',
-    fields: [
-      { label: 'Date', value: summary.dateLabel },
-      { label: 'Transactions Completed', value: String(summary.salesCount) },
-      { label: 'Gross Sales (KES)', value: formatKES(summary.grossSalesKes) },
-      { label: 'VAT Collected (16%)', value: formatKES(summary.vatKes) },
-      { label: 'Cost of Goods Sold', value: formatKES(summary.cogsKes) },
-      { label: 'Gross Margin / Profit', value: formatKES(summary.grossProfitKes) },
-      { label: 'Store Expenses', value: formatKES(summary.expensesKes) },
-      { label: 'Net Profit', value: formatKES(summary.netProfitKes) },
-      { label: 'Cash in Drawer', value: formatKES(summary.paymentBreakdown.cash) },
-      { label: 'M-Pesa Collections', value: formatKES(summary.paymentBreakdown.mpesa) },
-      { label: 'Card Sales', value: formatKES(summary.paymentBreakdown.card) },
-      { label: 'Credit Given Out', value: formatKES(summary.paymentBreakdown.credit) },
-      { label: 'Credit Repayments', value: formatKES(summary.repaymentsKes) },
-      {
-        label: 'Top Performing Item',
-        value: summary.topProduct
-          ? `${summary.topProduct.name} (${summary.topProduct.quantity} units · ${formatKES(summary.topProduct.revenueKes)})`
-          : 'None sold',
-      },
-      { label: 'Low Stock SKU Count', value: String(summary.lowStockCount) },
-    ],
-    recipientEmail: targetEmail,
-    actionUrl:
-      typeof window !== 'undefined'
-        ? `${window.location.origin}/reports`
-        : 'https://beckyshardware.co.ke/reports',
-    throttleKey: `daily_summary_${summary.dateKey}`,
-  });
 }

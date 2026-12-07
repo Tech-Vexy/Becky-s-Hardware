@@ -125,6 +125,10 @@ export class HardwareStoreDexieDB extends Dexie {
         if (!p.tags) p.tags = [];
       });
     });
+
+    this.version(5).stores({}).upgrade(async (tx) => {
+      await tx.table('syncQueue').where('status').equals('failed').modify({ status: 'pending' });
+    });
   }
 }
 

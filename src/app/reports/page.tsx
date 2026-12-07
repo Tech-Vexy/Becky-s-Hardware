@@ -1,9 +1,8 @@
 'use client';
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import { localDb } from '@/lib/dexie/db';
-import { useAuth } from '@/lib/auth/AuthContext';
-import { formatKES, formatDate } from '@/lib/utils/formatters';
+import { formatKES } from '@/lib/utils/formatters';
 import { Button } from '@/components/ui/Button';
 import { Card } from '@/components/ui/Card';
 import { Badge } from '@/components/ui/Badge';
@@ -21,50 +20,101 @@ import {
   Smartphone,
   CreditCard,
   Calendar,
-  Mail,
 } from 'lucide-react';
-import type { Sale, Expense, CustomerRepayment, Product } from '@/lib/types/database';
+import type { Sale, Expense, CustomerRepayment, Product, StockMovement, Return } from '@/lib/types/database';
 import { useNotifications } from '@/lib/notifications/NotificationContext';
+import { useAutoRefresh } from '@/lib/sync/useAutoRefresh';
 import {
   buildDailySummary,
-  sendDailySummaryEmail,
   dailySummaryTitle,
   dailySummaryMessage,
-  loadDailySummaryConfig,
 } from '@/lib/notifications/dailySummary';
+import {
+  buildProfitDailyRows,
+  getProfitPeriodRange,
+  getStoreDateKey,
+  type ProfitPeriod,
+} from '@/lib/reports/profitSummary';
 
 export default function ReportsPage() {
-  const { user, role, hasRole } = useAuth();
   const { showToast, addNotification } = useNotifications();
   const [sales, setSales] = useState<Sale[]>([]);
   const [expenses, setExpenses] = useState<Expense[]>([]);
   const [repayments, setRepayments] = useState<CustomerRepayment[]>([]);
   const [products, setProducts] = useState<Product[]>([]);
-  const [isSendingReport, setIsSendingReport] = useState(false);
+  const [stockMovements, setStockMovements] = useState<StockMovement[]>([]);
+  const [returns, setReturns] = useState<Return[]>([]);
+  const [isGeneratingReport, setIsGeneratingReport] = useState(false);
+  const [profitPeriod, setProfitPeriod] = useState<ProfitPeriod>('day');
+  const [profitDate, setProfitDate] = useState(getStoreDateKey);
 
-  useEffect(() => {
-    let cancelled = false;
-    const loadReports = async () => {
+  const loadReports = useCallback(async () => {
+    try {
       // Concurrently load sales, expenses, customer repayments, and active products
-      const [s, e, r, p] = await Promise.all([
+      const [s, e, r, p, movements, saleReturns] = await Promise.all([
         localDb.sales.where('status').equals('completed').toArray(),
         localDb.expenses.toArray(),
         localDb.customerRepayments.toArray(),
         localDb.products.filter((x) => x.active === true).toArray(),
+        localDb.stockMovements.toArray(),
+        localDb.returns.toArray(),
       ]);
-
-      if (cancelled) return;
 
       setSales(s);
       setExpenses(e);
       setRepayments(r);
       setProducts(p);
-    };
-    loadReports();
-    return () => {
-      cancelled = true;
-    };
+      setStockMovements(movements);
+      setReturns(saleReturns);
+    } catch (err) {
+      console.error('Failed to load report data:', err);
+    }
   }, []);
+
+  useEffect(() => {
+    void loadReports();
+  }, [loadReports]);
+  useAutoRefresh(loadReports, ['sales', 'products', 'all']);
+
+  const profitRows = useMemo(
+    () => buildProfitDailyRows(sales, expenses, returns, stockMovements, products, profitPeriod, profitDate),
+    [sales, expenses, returns, stockMovements, products, profitPeriod, profitDate]
+  );
+  const profitTotals = useMemo(
+    () =>
+      profitRows.reduce(
+        (totals, row) => ({
+          salesCount: totals.salesCount + row.salesCount,
+          grossSalesKes: totals.grossSalesKes + row.grossSalesKes,
+          returnsKes: totals.returnsKes + row.returnsKes,
+          costOfGoodsKes: totals.costOfGoodsKes + row.costOfGoodsKes,
+          expensesKes: totals.expensesKes + row.expensesKes,
+          netProfitKes: totals.netProfitKes + row.netProfitKes,
+          estimatedCostSales: totals.estimatedCostSales + row.estimatedCostSales,
+        }),
+        {
+          salesCount: 0,
+          grossSalesKes: 0,
+          returnsKes: 0,
+          costOfGoodsKes: 0,
+          expensesKes: 0,
+          netProfitKes: 0,
+          estimatedCostSales: 0,
+        }
+      ),
+    [profitRows]
+  );
+  const profitRange = getProfitPeriodRange(profitPeriod, profitDate);
+  const profitRangeLabel =
+    profitPeriod === 'day'
+      ? new Date(`${profitRange.startDate}T12:00:00+03:00`).toLocaleDateString('en-KE', {
+          day: 'numeric',
+          month: 'long',
+          year: 'numeric',
+        })
+      : `${new Date(`${profitRange.startDate}T12:00:00+03:00`).toLocaleDateString('en-KE')} – ${new Date(
+          `${profitRange.endDate}T12:00:00+03:00`
+        ).toLocaleDateString('en-KE')}`;
 
   // Memoized cash drawer and sales calculations (Z-Report)
   const { grossSales, totalTax, cashSales, cashRepayments, cashExpenses, netCashInDrawer } = useMemo(() => {
@@ -195,14 +245,10 @@ export default function ReportsPage() {
     window.print();
   };
 
-  const handleEmailDailyReport = async () => {
-    setIsSendingReport(true);
+  const handleGenerateDailySummary = async () => {
+    setIsGeneratingReport(true);
     try {
       const summary = await buildDailySummary();
-      const config = loadDailySummaryConfig();
-      const targetEmail = config.recipientEmail || user?.email || 'kamenengewa@gmail.com';
-
-      // Fire local notification
       addNotification({
         type: 'system',
         title: dailySummaryTitle(summary),
@@ -210,18 +256,11 @@ export default function ReportsPage() {
         link: '/reports',
         data: summary,
       });
-
-      // Send via Resend
-      const success = await sendDailySummaryEmail(summary, targetEmail);
-      if (success) {
-        showToast('system', 'Daily Report Sent', `Today's summary dispatched to ${targetEmail} via Resend.`);
-      } else {
-        showToast('system', 'Report Alert Logged', 'Summary computed. Verify RESEND_API_KEY if delivery failed.');
-      }
+      showToast('system', 'Daily Summary Ready', 'Summary generated and added to local notifications.');
     } catch (err: any) {
-      showToast('system', 'Error', err?.message || 'Failed to dispatch daily report');
+      showToast('system', 'Error', err?.message || 'Failed to generate daily summary');
     } finally {
-      setIsSendingReport(false);
+      setIsGeneratingReport(false);
     }
   };
 
@@ -250,12 +289,11 @@ export default function ReportsPage() {
           <Button
             variant="primary"
             size="sm"
-            isLoading={isSendingReport}
-            onClick={handleEmailDailyReport}
+            isLoading={isGeneratingReport}
+            onClick={handleGenerateDailySummary}
             className="flex items-center gap-1.5 font-bold shadow-sm"
           >
-            <Mail className="h-4 w-4" />
-            <span>Email Daily Report</span>
+            <span>Generate Daily Summary</span>
           </Button>
         </div>
       </div>
@@ -327,6 +365,119 @@ export default function ReportsPage() {
             </p>
           </div>
           <Badge variant="default">{todaySales.length} Transactions Today</Badge>
+        </div>
+
+        {/* Daily, weekly and monthly profit ledger */}
+        <div className="bg-white rounded-2xl border border-slate-200 shadow-sm p-6 space-y-4">
+          <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+            <div>
+              <h3 className="text-base font-bold text-slate-900">Sales &amp; Profit by Period</h3>
+              <p className="text-xs text-slate-500">
+                Profit includes sale cost snapshots, VAT, refunds, and recorded store expenses. Historical months remain available.
+              </p>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <div className="flex items-center gap-1 rounded-xl bg-slate-100 p-1">
+                {(['day', 'week', 'month'] as const).map((period) => (
+                  <button
+                    key={period}
+                    type="button"
+                    onClick={() => setProfitPeriod(period)}
+                    className={`rounded-lg px-3 py-1.5 text-xs font-bold capitalize ${
+                      profitPeriod === period ? 'bg-white text-slate-900 shadow-sm' : 'text-slate-500'
+                    }`}
+                  >
+                    {period === 'day' ? 'Daily' : period === 'week' ? 'Weekly' : 'Monthly'}
+                  </button>
+                ))}
+              </div>
+              <label className="flex items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600">
+                <Calendar className="h-4 w-4" />
+                <span className="sr-only">Choose a date in the reporting period</span>
+                <input
+                  type="date"
+                  value={profitDate}
+                  onChange={(event) => setProfitDate(event.target.value)}
+                  className="bg-transparent outline-none"
+                />
+              </label>
+            </div>
+          </div>
+
+          <div className="text-xs font-bold text-slate-600">{profitRangeLabel}</div>
+
+          <div className="grid grid-cols-2 gap-3 lg:grid-cols-6">
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3">
+              <div className="text-[10px] font-bold uppercase text-emerald-700">Gross Sales</div>
+              <div className="mt-1 text-lg font-black text-emerald-900">{formatKES(profitTotals.grossSalesKes)}</div>
+              <div className="text-[10px] text-emerald-700">{profitTotals.salesCount} completed sales</div>
+            </div>
+            <div className="rounded-xl border border-blue-200 bg-blue-50 p-3">
+              <div className="text-[10px] font-bold uppercase text-blue-700">Cost of Goods</div>
+              <div className="mt-1 text-lg font-black text-blue-900">{formatKES(profitTotals.costOfGoodsKes)}</div>
+            </div>
+            <div className="rounded-xl border border-red-200 bg-red-50 p-3">
+              <div className="text-[10px] font-bold uppercase text-red-700">Returns</div>
+              <div className="mt-1 text-lg font-black text-red-900">{formatKES(profitTotals.returnsKes)}</div>
+            </div>
+            <div className="rounded-xl border border-amber-200 bg-amber-50 p-3">
+              <div className="text-[10px] font-bold uppercase text-amber-700">Store Expenses</div>
+              <div className="mt-1 text-lg font-black text-amber-900">{formatKES(profitTotals.expensesKes)}</div>
+            </div>
+            <div className="rounded-xl border border-violet-200 bg-violet-50 p-3">
+              <div className="text-[10px] font-bold uppercase text-violet-700">Net Profit</div>
+              <div className="mt-1 text-lg font-black text-violet-900">{formatKES(profitTotals.netProfitKes)}</div>
+              <div className="text-[10px] text-violet-700">After VAT and expenses</div>
+            </div>
+            <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+              <div className="text-[10px] font-bold uppercase text-slate-500">Reporting Period</div>
+              <div className="mt-1 text-lg font-black capitalize text-slate-900">{profitPeriod}</div>
+              <div className="text-[10px] text-slate-500">Stored sales are not reset or removed</div>
+            </div>
+          </div>
+
+          {profitTotals.estimatedCostSales > 0 && (
+            <p className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-[11px] text-amber-800">
+              {profitTotals.estimatedCostSales} sale(s) are missing historical cost snapshots; current catalogue costs were used for those lines.
+            </p>
+          )}
+
+          <div className="overflow-x-auto rounded-xl border border-slate-200">
+            <table className="w-full min-w-[720px] text-left text-xs">
+              <thead className="bg-slate-50 text-[10px] font-bold uppercase tracking-wide text-slate-500">
+                <tr>
+                  <th className="px-3 py-2.5">Date</th>
+                  <th className="px-3 py-2.5 text-right">Sales</th>
+                  <th className="px-3 py-2.5 text-right">Gross Sales</th>
+                  <th className="px-3 py-2.5 text-right">Returns</th>
+                  <th className="px-3 py-2.5 text-right">Cost of Goods</th>
+                  <th className="px-3 py-2.5 text-right">Expenses</th>
+                  <th className="px-3 py-2.5 text-right">Net Profit</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100">
+                {profitRows.map((row) => (
+                  <tr key={row.dateKey} className="text-slate-700">
+                    <td className="px-3 py-2.5 font-semibold">
+                      {new Date(`${row.dateKey}T12:00:00+03:00`).toLocaleDateString('en-KE', {
+                        weekday: 'short',
+                        day: 'numeric',
+                        month: 'short',
+                      })}
+                    </td>
+                    <td className="px-3 py-2.5 text-right">{row.salesCount}</td>
+                    <td className="px-3 py-2.5 text-right">{formatKES(row.grossSalesKes)}</td>
+                    <td className="px-3 py-2.5 text-right text-red-700">{formatKES(row.returnsKes)}</td>
+                    <td className="px-3 py-2.5 text-right">{formatKES(row.costOfGoodsKes)}</td>
+                    <td className="px-3 py-2.5 text-right">{formatKES(row.expensesKes)}</td>
+                    <td className={`px-3 py-2.5 text-right font-bold ${row.netProfitKes < 0 ? 'text-red-700' : 'text-emerald-700'}`}>
+                      {formatKES(row.netProfitKes)}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
         </div>
 
         <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3">

@@ -149,17 +149,15 @@ test('Realtime Event Handler: M-Pesa payment verification dispatch', () => {
   assert.equal(updateNotif.verified, true);
 });
 
-test('Daily Summary Configuration & Resend Email Targeting: Defaults to kamenengewa@gmail.com', () => {
+test('Daily Summary Configuration: Report delivery is local-only', () => {
   const DEFAULT_CONFIG = {
     enabled: true,
     time: '20:00',
-    email: true,
-    recipientEmail: 'kamenengewa@gmail.com',
     localNotifications: true,
   };
 
-  assert.equal(DEFAULT_CONFIG.email, true);
-  assert.equal(DEFAULT_CONFIG.recipientEmail, 'kamenengewa@gmail.com');
+  assert.equal(DEFAULT_CONFIG.enabled, true);
+  assert.equal(DEFAULT_CONFIG.time, '20:00');
   assert.equal(DEFAULT_CONFIG.localNotifications, true);
 
   // Normalization logic
@@ -167,11 +165,6 @@ test('Daily Summary Configuration & Resend Email Targeting: Defaults to kameneng
     return {
       enabled: typeof raw?.enabled === 'boolean' ? raw.enabled : DEFAULT_CONFIG.enabled,
       time: typeof raw?.time === 'string' ? raw.time : DEFAULT_CONFIG.time,
-      email: typeof raw?.email === 'boolean' ? raw.email : DEFAULT_CONFIG.email,
-      recipientEmail:
-        typeof raw?.recipientEmail === 'string' && raw.recipientEmail.includes('@')
-          ? raw.recipientEmail.trim()
-          : DEFAULT_CONFIG.recipientEmail,
       localNotifications:
         typeof raw?.localNotifications === 'boolean'
           ? raw.localNotifications
@@ -180,13 +173,8 @@ test('Daily Summary Configuration & Resend Email Targeting: Defaults to kameneng
   }
 
   // Fallback test
-  const emptyNorm = normalizeConfig({});
-  assert.equal(emptyNorm.recipientEmail, 'kamenengewa@gmail.com');
-  assert.equal(emptyNorm.localNotifications, true);
-
-  // Custom email override
-  const customNorm = normalizeConfig({ recipientEmail: 'owner@beckyshardware.co.ke' });
-  assert.equal(customNorm.recipientEmail, 'owner@beckyshardware.co.ke');
+  const emptyNorm = normalizeConfig({ email: true, recipientEmail: 'owner@example.com' });
+  assert.deepEqual(emptyNorm, DEFAULT_CONFIG);
 });
 
 test('Local Notification Dispatch: Verifies local notification options and mute state', () => {

@@ -40,7 +40,19 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { useAutoRefresh } from '@/lib/sync/useAutoRefresh';
-import type { Product, Customer, PaymentMethod, StockMovement, Sale, Invoice, InvoiceItem, ProductTag } from '@/lib/types/database';
+import { getStoreDateKey } from '@/lib/reports/profitSummary';
+import type {
+  Product,
+  Customer,
+  PaymentMethod,
+  StockMovement,
+  Sale,
+  SaleItem,
+  Payment,
+  Invoice,
+  InvoiceItem,
+  ProductTag,
+} from '@/lib/types/database';
 import { TagPill } from '@/components/ui/TagInput';
 
 export default function POSPage() {
@@ -110,9 +122,14 @@ export default function POSPage() {
   // Live Daily Sales Tracking inside POS
   const [todaySales, setTodaySales] = useState<Sale[]>([]);
   const [isDailySalesModalOpen, setIsDailySalesModalOpen] = useState(false);
+  const [salesLogDate, setSalesLogDate] = useState(getStoreDateKey);
+  const [salesLogRecords, setSalesLogRecords] = useState<Sale[]>([]);
   const [dailySalesFilter, setDailySalesFilter] = useState<'all' | 'cash' | 'mpesa' | 'credit'>('all');
   const [dailySalesSearch, setDailySalesSearch] = useState('');
   const [selectedSaleDetail, setSelectedSaleDetail] = useState<Sale | null>(null);
+  const [editingSale, setEditingSale] = useState<Sale | null>(null);
+  const [isSavingSaleEdit, setIsSavingSaleEdit] = useState(false);
+  const canEditSales = hasRole(['admin', 'store_manager']);
 
   // Item Price Update Modal (Sale override or Master Catalog update)
   const [isItemPriceModalOpen, setIsItemPriceModalOpen] = useState(false);
@@ -130,11 +147,9 @@ export default function POSPage() {
 
   const loadTodaySales = useCallback(async () => {
     try {
-      const todayStr = new Date().toISOString().slice(0, 10);
+      const todayStr = getStoreDateKey();
       const filtered = await localDb.sales
-        .where('created_at')
-        .startsWith(todayStr)
-        .filter((s) => s.status === 'completed')
+        .filter((sale) => sale.status === 'completed' && getStoreDateKey(new Date(sale.completed_at || sale.created_at)) === todayStr)
         .toArray();
       setTodaySales(
         filtered.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime())
@@ -144,9 +159,29 @@ export default function POSPage() {
     }
   }, []);
 
+  const loadSalesLog = useCallback(async (dateKey: string) => {
+    try {
+      const sales = await localDb.sales
+        .filter(
+          (sale) =>
+            sale.status === 'completed' &&
+            getStoreDateKey(new Date(sale.completed_at || sale.created_at)) === dateKey
+        )
+        .toArray();
+      setSalesLogRecords(sales.sort((a, b) => new Date(b.created_at).getTime() - new Date(a.created_at).getTime()));
+    } catch (err) {
+      console.warn('Failed to load selected sales log date:', err);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (isDailySalesModalOpen) void loadSalesLog(salesLogDate);
+  }, [isDailySalesModalOpen, salesLogDate, loadSalesLog]);
+
   // Auto-refresh POS daily sales & stock upon background polling or incoming transactions
   useAutoRefresh(() => {
     loadTodaySales();
+    if (isDailySalesModalOpen) loadSalesLog(salesLogDate);
     localDb.products
       .filter((x) => x.active === true)
       .toArray()
@@ -161,15 +196,17 @@ export default function POSPage() {
       try {
         // Ensure the local catalogue is seeded before the first read
         await initializeLocalStoreDatabase();
-        const todayStr = new Date().toISOString().slice(0, 10);
+        const todayStr = getStoreDateKey();
         const [prods, custs, draft, filteredSales] = await Promise.all([
           localDb.products.filter((x) => x.active === true).toArray(),
           localDb.customers.filter((x) => x.active === true).toArray(),
           localDb.draftCart.get('current_pos_cart').catch(() => null),
           localDb.sales
-            .where('created_at')
-            .startsWith(todayStr)
-            .filter((s) => s.status === 'completed')
+            .filter(
+              (sale) =>
+                sale.status === 'completed' &&
+                getStoreDateKey(new Date(sale.completed_at || sale.created_at)) === todayStr
+            )
             .toArray()
             .catch(() => []),
         ]);
@@ -986,6 +1023,46 @@ export default function POSPage() {
     });
   };
 
+  const openSaleEditor = (sale: Sale) => {
+    setEditingSale({
+      ...sale,
+      items: (sale.items || []).map((item) => ({ ...item })),
+      payments: (sale.payments || []).map((payment) => ({ ...payment })),
+    });
+  };
+
+  const handleSaveSaleEdit = async () => {
+    if (!editingSale || !canEditSales) return;
+    setIsSavingSaleEdit(true);
+    try {
+      await syncEngine.updateSale(editingSale);
+      setEditingSale(null);
+      await loadTodaySales();
+      showToast('system', 'Sale Updated', 'Changes were saved locally and queued for cloud sync.', '/pos');
+    } catch (err: any) {
+      showToast('system', 'Sale Update Failed', err?.message || 'Could not update this sale.', '/pos');
+    } finally {
+      setIsSavingSaleEdit(false);
+    }
+  };
+
+  const handleVoidSale = async (sale: Sale) => {
+    if (!canEditSales) return;
+    const confirmed = window.confirm(
+      `Void sale ${sale.receipt_number}? This keeps the audit history and restores its sold quantities to stock.`
+    );
+    if (!confirmed) return;
+
+    try {
+      await syncEngine.voidSale(sale.id);
+      if (selectedSaleDetail?.id === sale.id) setSelectedSaleDetail(null);
+      await loadTodaySales();
+      showToast('system', 'Sale Voided', 'The sale was voided and stock restoration was queued for cloud sync.', '/pos');
+    } catch (err: any) {
+      showToast('system', 'Sale Void Failed', err?.message || 'Could not void this sale.', '/pos');
+    }
+  };
+
   // Generate and print official Tax Invoice directly from POS Cart
   const handleGenerateInvoiceFromCart = async () => {
     if (cart.length === 0 || !user) return;
@@ -1079,7 +1156,7 @@ export default function POSPage() {
 
   const filteredDailySales = useMemo(() => {
     const q = dailySalesSearch.toLowerCase().trim();
-    return todaySales.filter((s) => {
+    return salesLogRecords.filter((s) => {
       if (dailySalesFilter !== 'all') {
         const hasMethod = s.payments?.some((p) => p.method === dailySalesFilter);
         if (!hasMethod) return false;
@@ -1093,7 +1170,27 @@ export default function POSPage() {
       }
       return true;
     });
-  }, [todaySales, dailySalesFilter, dailySalesSearch]);
+  }, [salesLogRecords, dailySalesFilter, dailySalesSearch]);
+
+  const salesLogTotals = useMemo(() => {
+    const totals = { gross: 0, cash: 0, mpesa: 0, credit: 0 };
+    for (const sale of salesLogRecords) {
+      totals.gross += sale.total_kes;
+      for (const payment of sale.payments || []) {
+        if (payment.method === 'cash') totals.cash += payment.amount_kes;
+        if (payment.method === 'mpesa') totals.mpesa += payment.amount_kes;
+        if (payment.method === 'credit') totals.credit += payment.amount_kes;
+      }
+    }
+    return totals;
+  }, [salesLogRecords]);
+
+  const editingSubtotal = (editingSale?.items || []).reduce(
+    (sum, item) => sum + item.quantity * item.unit_price_kes,
+    0
+  );
+  const editingDiscount = (editingSale?.items || []).reduce((sum, item) => sum + item.discount_kes, 0);
+  const editingTotal = Math.max(0, editingSubtotal - editingDiscount);
 
   return (
     <div className="flex flex-col gap-3">
@@ -1154,7 +1251,11 @@ export default function POSPage() {
 
           <button
             type="button"
-            onClick={() => setIsDailySalesModalOpen(true)}
+            onClick={() => {
+              const today = getStoreDateKey();
+              setSalesLogDate(today);
+              setIsDailySalesModalOpen(true);
+            }}
             className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-white text-xs font-bold transition-all border border-slate-700 shadow-2xs hover:border-slate-600 active:scale-95"
           >
             <Receipt className="h-3.5 w-3.5 text-amber-400" />
@@ -2216,8 +2317,8 @@ export default function POSPage() {
       <Modal
         isOpen={isDailySalesModalOpen}
         onClose={() => setIsDailySalesModalOpen(false)}
-        title="Today's Sales & Register Log"
-        description={`Live sales tracking for today (${new Date().toLocaleDateString('en-GB')})`}
+        title="Sales & Register Log"
+        description={`Sales for ${new Date(`${salesLogDate}T12:00:00+03:00`).toLocaleDateString('en-GB')}`}
         maxWidth="2xl"
       >
         <div className="space-y-4 text-xs">
@@ -2225,28 +2326,38 @@ export default function POSPage() {
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div className="bg-slate-50 p-3 rounded-xl border border-slate-200">
               <span className="text-[10px] uppercase font-bold text-slate-400">Total Sales</span>
-              <div className="text-lg font-black text-slate-900 mt-0.5">{formatKES(todayTotalGross)}</div>
-              <div className="text-[10px] text-slate-400">{todayCount} ring-ups</div>
+              <div className="text-lg font-black text-slate-900 mt-0.5">{formatKES(salesLogTotals.gross)}</div>
+              <div className="text-[10px] text-slate-400">{salesLogRecords.length} ring-ups</div>
             </div>
             <div className="bg-amber-50/60 p-3 rounded-xl border border-amber-200">
               <span className="text-[10px] uppercase font-bold text-amber-700">Cash in Register</span>
-              <div className="text-lg font-black text-amber-900 mt-0.5">{formatKES(todayCashTotal)}</div>
+              <div className="text-lg font-black text-amber-900 mt-0.5">{formatKES(salesLogTotals.cash)}</div>
               <div className="text-[10px] text-amber-700">Drawer cash</div>
             </div>
             <div className="bg-emerald-50/60 p-3 rounded-xl border border-emerald-200">
               <span className="text-[10px] uppercase font-bold text-emerald-700">M-Pesa Till</span>
-              <div className="text-lg font-black text-emerald-900 mt-0.5">{formatKES(todayMpesaTotal)}</div>
+              <div className="text-lg font-black text-emerald-900 mt-0.5">{formatKES(salesLogTotals.mpesa)}</div>
               <div className="text-[10px] text-emerald-700">Digital collections</div>
             </div>
             <div className="bg-blue-50/60 p-3 rounded-xl border border-blue-200">
               <span className="text-[10px] uppercase font-bold text-blue-700">Credit / Account</span>
-              <div className="text-lg font-black text-blue-900 mt-0.5">{formatKES(todayCreditTotal)}</div>
+              <div className="text-lg font-black text-blue-900 mt-0.5">{formatKES(salesLogTotals.credit)}</div>
               <div className="text-[10px] text-blue-700">On account</div>
             </div>
           </div>
 
           {/* Search & Filter Bar */}
           <div className="flex flex-col sm:flex-row gap-2 items-center justify-between">
+            <label className="flex w-full items-center gap-2 rounded-xl border border-slate-200 px-3 py-2 text-xs font-semibold text-slate-600 sm:w-auto">
+              <CalendarDays className="h-4 w-4" />
+              <span className="sr-only">Choose sales log date</span>
+              <input
+                type="date"
+                value={salesLogDate}
+                onChange={(event) => setSalesLogDate(event.target.value)}
+                className="bg-transparent outline-none"
+              />
+            </label>
             <div className="relative w-full sm:w-64">
               <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-3.5 w-3.5 text-slate-400" />
               <input
@@ -2346,6 +2457,28 @@ export default function POSPage() {
                                 <Printer className="h-3 w-3" />
                                 <span>Reprint</span>
                               </button>
+                              {canEditSales && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => openSaleEditor(s)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-blue-200 bg-blue-50 px-2 py-1.5 text-[10px] font-bold text-blue-800 hover:bg-blue-100 min-h-8"
+                                    title="Edit sale"
+                                  >
+                                    <Edit2 className="h-3 w-3" />
+                                    <span>Edit</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => handleVoidSale(s)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-red-200 bg-red-50 px-2 py-1.5 text-[10px] font-bold text-red-800 hover:bg-red-100 min-h-8"
+                                    title="Void sale and restore stock"
+                                  >
+                                    <Trash2 className="h-3 w-3" />
+                                    <span>Void</span>
+                                  </button>
+                                </>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -2390,6 +2523,270 @@ export default function POSPage() {
             </Button>
           </div>
         </div>
+      </Modal>
+
+      <Modal
+        isOpen={Boolean(editingSale)}
+        onClose={() => {
+          if (!isSavingSaleEdit) setEditingSale(null);
+        }}
+        title={`Edit Sale ${editingSale?.receipt_number || ''}`}
+        description="Updating items and payments recalculates totals and adjusts stock locally before cloud sync."
+        maxWidth="4xl"
+      >
+        {editingSale && (
+          <div className="space-y-5 text-xs">
+            <div className="grid gap-3 sm:grid-cols-2">
+              <label className="space-y-1 font-bold text-slate-700">
+                Customer account
+                <select
+                  value={editingSale.customer_id || ''}
+                  onChange={(event) => {
+                    const selected = customers.find((customer) => customer.id === event.target.value);
+                    setEditingSale({
+                      ...editingSale,
+                      customer_id: selected?.id || null,
+                      customer_name_snapshot: selected?.full_name || editingSale.customer_name_snapshot,
+                    });
+                  }}
+                  className="w-full rounded-xl border border-slate-300 p-2 font-normal"
+                >
+                  <option value="">Walk-in / custom customer</option>
+                  {customers.map((customer) => (
+                    <option key={customer.id} value={customer.id}>
+                      {customer.full_name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              {!editingSale.customer_id && (
+                <label className="space-y-1 font-bold text-slate-700">
+                  Customer name
+                  <input
+                    value={editingSale.customer_name_snapshot || ''}
+                    onChange={(event) =>
+                      setEditingSale({ ...editingSale, customer_name_snapshot: event.target.value || null })
+                    }
+                    className="w-full rounded-xl border border-slate-300 p-2 font-normal"
+                    placeholder="Walk-In Customer"
+                  />
+                </label>
+              )}
+              <label className="space-y-1 font-bold text-slate-700 sm:col-span-2">
+                Notes
+                <textarea
+                  value={editingSale.notes || ''}
+                  onChange={(event) => setEditingSale({ ...editingSale, notes: event.target.value })}
+                  rows={2}
+                  className="w-full rounded-xl border border-slate-300 p-2 font-normal"
+                />
+              </label>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <h4 className="font-bold text-slate-900">Items and negotiated prices</h4>
+                <select
+                  value=""
+                  onChange={(event) => {
+                    const product = products.find((candidate) => candidate.id === event.target.value);
+                    if (!product) return;
+                    const newItem: SaleItem = {
+                      product_id: product.id,
+                      product_name_snapshot: product.product_name,
+                      sku_snapshot: product.sku,
+                      quantity: 1,
+                      unit_price_kes: product.selling_price_kes,
+                      discount_kes: 0,
+                      line_total_kes: product.selling_price_kes,
+                      unit_cost_kes: product.buying_price_kes,
+                    };
+                    setEditingSale({ ...editingSale, items: [...(editingSale.items || []), newItem] });
+                  }}
+                  className="rounded-lg border border-slate-300 p-2 text-xs"
+                >
+                  <option value="">Add an item…</option>
+                  {products.filter((product) => product.active).map((product) => (
+                    <option key={product.id} value={product.id}>
+                      {product.product_name} — {formatKES(product.selling_price_kes)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div className="space-y-2">
+                {(editingSale.items || []).map((item, index) => (
+                  <div key={`${item.product_id}-${index}`} className="grid items-center gap-2 rounded-xl border border-slate-200 p-3 sm:grid-cols-[minmax(0,1fr)_90px_120px_120px_36px]">
+                    <div className="min-w-0">
+                      <div className="truncate font-bold text-slate-800">{item.product_name_snapshot}</div>
+                      <div className="font-mono text-[10px] text-slate-400">{item.sku_snapshot}</div>
+                    </div>
+                    <label className="space-y-1 text-[10px] font-bold text-slate-500">
+                      Qty
+                      <input
+                        type="number"
+                        min="0.001"
+                        step="0.001"
+                        value={item.quantity}
+                        onChange={(event) => {
+                          const items = [...(editingSale.items || [])];
+                          items[index] = { ...item, quantity: Number(event.target.value) || 0 };
+                          setEditingSale({ ...editingSale, items });
+                        }}
+                        className="w-full rounded-lg border border-slate-300 p-2 text-xs font-normal text-slate-800"
+                      />
+                    </label>
+                    <label className="space-y-1 text-[10px] font-bold text-slate-500">
+                      Unit price
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={item.unit_price_kes}
+                        onChange={(event) => {
+                          const items = [...(editingSale.items || [])];
+                          items[index] = { ...item, unit_price_kes: Number(event.target.value) || 0 };
+                          setEditingSale({ ...editingSale, items });
+                        }}
+                        className="w-full rounded-lg border border-slate-300 p-2 text-xs font-normal text-slate-800"
+                      />
+                    </label>
+                    <label className="space-y-1 text-[10px] font-bold text-slate-500">
+                      Discount
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={item.discount_kes}
+                        onChange={(event) => {
+                          const items = [...(editingSale.items || [])];
+                          items[index] = { ...item, discount_kes: Number(event.target.value) || 0 };
+                          setEditingSale({ ...editingSale, items });
+                        }}
+                        className="w-full rounded-lg border border-slate-300 p-2 text-xs font-normal text-slate-800"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setEditingSale({
+                          ...editingSale,
+                          items: (editingSale.items || []).filter((_, itemIndex) => itemIndex !== index),
+                        })
+                      }
+                      className="rounded-lg p-2 text-red-600 hover:bg-red-50"
+                      aria-label={`Remove ${item.product_name_snapshot}`}
+                    >
+                      <Trash2 className="h-4 w-4" />
+                    </button>
+                  </div>
+                ))}
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between">
+                <h4 className="font-bold text-slate-900">Payments</h4>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  onClick={() =>
+                    setEditingSale({
+                      ...editingSale,
+                      payments: [
+                        ...(editingSale.payments || []),
+                        {
+                          method: 'cash',
+                          amount_kes: 0,
+                          verification_status: 'verified',
+                          received_by: editingSale.cashier_id,
+                        },
+                      ],
+                    })
+                  }
+                >
+                  Add Payment
+                </Button>
+              </div>
+              {(editingSale.payments || []).map((payment, index) => (
+                <div key={`${payment.id || payment.method}-${index}`} className="grid items-end gap-2 sm:grid-cols-[140px_1fr_1fr_36px]">
+                  <label className="space-y-1 text-[10px] font-bold text-slate-500">
+                    Method
+                    <select
+                      value={payment.method}
+                      onChange={(event) => {
+                        const payments = [...(editingSale.payments || [])];
+                        payments[index] = { ...payment, method: event.target.value as PaymentMethod };
+                        setEditingSale({ ...editingSale, payments });
+                      }}
+                      className="w-full rounded-lg border border-slate-300 p-2 text-xs font-normal text-slate-800"
+                    >
+                      {(['cash', 'mpesa', 'card', 'bank_transfer', 'credit', 'cheque', 'other'] as const).map((method) => (
+                        <option key={method} value={method}>{method.replace('_', ' ')}</option>
+                      ))}
+                    </select>
+                  </label>
+                  <label className="space-y-1 text-[10px] font-bold text-slate-500">
+                    Amount
+                    <input
+                      type="number"
+                      min="0.01"
+                      step="0.01"
+                      value={payment.amount_kes}
+                      onChange={(event) => {
+                        const payments = [...(editingSale.payments || [])];
+                        payments[index] = { ...payment, amount_kes: Number(event.target.value) || 0 };
+                        setEditingSale({ ...editingSale, payments });
+                      }}
+                      className="w-full rounded-lg border border-slate-300 p-2 text-xs font-normal text-slate-800"
+                    />
+                  </label>
+                  <label className="space-y-1 text-[10px] font-bold text-slate-500">
+                    Reference
+                    <input
+                      value={payment.provider_reference || ''}
+                      onChange={(event) => {
+                        const payments = [...(editingSale.payments || [])];
+                        payments[index] = { ...payment, provider_reference: event.target.value || null };
+                        setEditingSale({ ...editingSale, payments });
+                      }}
+                      className="w-full rounded-lg border border-slate-300 p-2 text-xs font-normal text-slate-800"
+                    />
+                  </label>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setEditingSale({
+                        ...editingSale,
+                        payments: (editingSale.payments || []).filter((_, paymentIndex) => paymentIndex !== index),
+                      })
+                    }
+                    className="rounded-lg p-2 text-red-600 hover:bg-red-50"
+                    aria-label="Remove payment"
+                  >
+                    <Trash2 className="h-4 w-4" />
+                  </button>
+                </div>
+              ))}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 border-t border-slate-200 pt-4">
+              <div className="text-xs text-slate-600">
+                <span>Subtotal {formatKES(editingSubtotal)} · Discount {formatKES(editingDiscount)} · Total </span>
+                <strong className="text-slate-900">{formatKES(editingTotal)}</strong>
+                <span> · Paid {formatKES((editingSale.payments || []).reduce((sum, payment) => sum + payment.amount_kes, 0))}</span>
+              </div>
+              <div className="flex gap-2">
+                <Button type="button" variant="outline" onClick={() => setEditingSale(null)} disabled={isSavingSaleEdit}>
+                  Cancel
+                </Button>
+                <Button type="button" onClick={handleSaveSaleEdit} isLoading={isSavingSaleEdit}>
+                  Save Sale
+                </Button>
+              </div>
+            </div>
+          </div>
+        )}
       </Modal>
     </div>
   );
